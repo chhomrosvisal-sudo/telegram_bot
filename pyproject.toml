@@ -1,0 +1,8 @@
+[project]
+name = "telegram-video-bot"
+version = "0.1.0"
+requires-python = ">=3.12,<3.15"
+dependencies = ["pyTelegramBotAPI", "yt-dlp[default,curl-cffi]"]
+
+[tool.vercel]
+entrypoint = "app:app"

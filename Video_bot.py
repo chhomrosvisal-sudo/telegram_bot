@@ -2,130 +2,92 @@ import telebot
 import yt_dlp
 import os
 import re
-import unicodedata # Added for robust Unicode filename handling
+import tempfile
 
-# Your bot token - REPLACE WITH YOUR ACTUAL TOKEN
-BOT_TOKEN = "8581963441:AAE8WtEdXBtqf-ZOXIIsNRJ15Z0I_1zaszg"
-bot = telebot.TeleBot(BOT_TOKEN)
+# Configure BOT_TOKEN in Vercel Environment Variables or your local shell.
+BOT_TOKEN = os.environ.get('BOT_TOKEN', '')
+if not BOT_TOKEN:
+    raise RuntimeError('Set the BOT_TOKEN environment variable before starting the bot.')
+# Webhook work must complete inside the ASGI invocation, not a detached thread.
+bot = telebot.TeleBot(BOT_TOKEN, threaded=False)
 
-# Optional: cookies for private/age-restricted videos
-COOKIE_FILE = 'cookies.txt' 
-if not os.path.exists(COOKIE_FILE):
+COOKIE_FILE = os.environ.get('COOKIE_FILE', 'cookies.txt')
+if not os.path.isfile(COOKIE_FILE):
     COOKIE_FILE = None
+FFMPEG_PATH = os.environ.get('FFMPEG_PATH', '')
+IS_VERCEL = bool(os.environ.get('VERCEL'))
 
-# 🛑 CRITICAL FIX: Direct FFmpeg Path for merging video and audio
-# This path must point directly to the 'ffmpeg.exe' file.
-FFMPEG_PATH = 'C:/ffmpep/ffmpeg-8.0.1-essentials_build/bin/ffmpeg.exe' 
-
-# --- Helper Function (Fixed for robust cleanup and renaming) ---
-
-def send_file(chat_id, filename):
-    # 1. Normalize filename to handle complex Unicode characters (like Khmer)
-    try:
-        # Normalize the filename path for better Windows compatibility
-        filename = unicodedata.normalize('NFKC', filename)
-    except Exception:
-        pass # Ignore normalization errors
-
-    # Check if the file was actually downloaded
-    if not os.path.exists(filename):
-        bot.send_message(chat_id, f"❌ Downloaded file not found: {filename}")
-        return
-
-    # Clean illegal Windows characters
-    folder, file = os.path.split(filename)
-    safe_file = re.sub(r'[\\/*?:"<>|]', "", file)
-    safe_filename = os.path.join(folder, safe_file)
-    
-    final_file_path = filename
-
-    if filename != safe_filename:
-        try:
-            # Rename the file to the clean name
-            os.rename(filename, safe_filename)
-            final_file_path = safe_filename
-        except Exception as rename_error:
-            # If rename fails (file lock/permission), we try to use the original path
-            print(f"Warning: Rename failed. Error: {rename_error}")
-            final_file_path = filename 
-
-    try:
-        # 2. Attempt to send the file
-        if os.path.exists(final_file_path):
-            with open(final_file_path, 'rb') as video:
-                bot.send_document(chat_id, video)
-        else:
-            bot.send_message(chat_id, f"❌ File not found at final path: {final_file_path}")
-    except Exception as e:
-        # Handle errors during SENDING
-        bot.send_message(chat_id, f"❌ Failed to send video. Error: {e}")
-    finally:
-        # 3. GUARANTEED DELETION BLOCK (Ensures file is NOT left on your laptop)
-        if os.path.exists(final_file_path):
-            os.remove(final_file_path)
-            print(f"Cleaned up file: {final_file_path}")
-        elif os.path.exists(filename):
-             os.remove(filename)
-             print(f"Cleaned up original file: {filename}")
+# Telegram's hosted Bot API accepts video uploads up to 50 MB.
+MAX_VIDEO_BYTES = 50_000_000
 
 
-## --- Bot Handlers ---
+def send_file(chat_id, filename, reply_to_message_id):
+    if not os.path.isfile(filename):
+        raise FileNotFoundError("The finished video file could not be found.")
+    if os.path.getsize(filename) > MAX_VIDEO_BYTES:
+        raise ValueError("This video is too large to send. Please try a shorter video (under 50 MB).")
+    with open(filename, 'rb') as video:
+        bot.send_video(
+            chat_id, video, supports_streaming=True,
+            reply_to_message_id=reply_to_message_id, timeout=120,
+        )
+
 
 @bot.message_handler(commands=['start'])
 def start(msg):
-    bot.reply_to(msg, "Send me any video link or playlist. I will download it for you 🎬")
+    bot.reply_to(msg, "Send me a video link and I will reply with the video.")
 
-@bot.message_handler(func=lambda msg: True)
+
+@bot.message_handler(content_types=['text'], func=lambda msg: True)
 def download_video(msg):
-    url = msg.text.strip()
+    match = re.search(r'https?://[^\s<>]+', msg.text or '')
+    if not match:
+        bot.reply_to(msg, "Please send a video link starting with https://")
+        return
+
+    url = match.group(0)
     chat_id = msg.chat.id
-    status_msg = bot.send_message(chat_id, "📥 Downloading, please wait...")
-
+    status_msg = bot.reply_to(msg, "Downloading your video, please wait...")
     try:
-        downloaded_files = []
-        
-        def hook(d):
-            if d['status'] == 'finished':
-                downloaded_files.append(d['filename'])
-        
-        ydl_opts = {
-            'format': 'bestvideo+bestaudio/best', 
-            'merge_output_format': 'mp4',
-            # 🛑 FIX: Save directly to the script directory for simplicity
-            'outtmpl': '%(title)s.%(ext)s', 
-            
-            'ffmpeg_location': FFMPEG_PATH, 
-            
-            'noplaylist': False,
-            'ignoreerrors': True,
-            'retries': 3,
-            'quiet': True, # Keep it True unless you need to debug a failure
-            'nocheckcertificate': True,
-            'geo_bypass': True,
-            'cookiefile': COOKIE_FILE,
-            'progress_hooks': [hook],
-        }
+        with tempfile.TemporaryDirectory(prefix='telegram-video-') as download_dir:
+            downloaded_files = []
+            ydl_opts = {
+                # Vercel uses a ready-made MP4, requiring no FFmpeg binary.
+                'format': ('best[ext=mp4][vcodec!=none][acodec!=none]' if IS_VERCEL else
+                           'best[ext=mp4][vcodec!=none][acodec!=none]/bestvideo[ext=mp4]+bestaudio[ext=m4a]/best'),
+                'merge_output_format': 'mp4',
+                'outtmpl': os.path.join(download_dir, '%(id)s.%(ext)s'),
+                'windowsfilenames': True,
+                'noplaylist': True,
+                'retries': 1,
+                'socket_timeout': 20,
+                'max_filesize': MAX_VIDEO_BYTES,
+                'cachedir': False,
+                'quiet': True,
+                'cookiefile': COOKIE_FILE,
+                # Called after merging and moving the finished video.
+                'post_hooks': [downloaded_files.append],
+            }
+            if os.path.isfile(FFMPEG_PATH):
+                ydl_opts['ffmpeg_location'] = FFMPEG_PATH
 
-        with yt_dlp.YoutubeDL(ydl_opts) as ydl:
-            ydl.download([url]) 
+            with yt_dlp.YoutubeDL(ydl_opts) as ydl:
+                ydl.download([url])
 
-        if not downloaded_files:
-            bot.edit_message_text("❌ No downloadable video found or extraction failed.", chat_id, status_msg.message_id)
-            return
-
-        for filename in downloaded_files:
-            send_file(chat_id, filename)
-
-        bot.edit_message_text("✅ All downloads completed!", chat_id, status_msg.message_id)
-
-    except Exception as e:
-        bot.edit_message_text(f"❌ Failed to download. Error: {e}", chat_id, status_msg.message_id)
-        if 'downloaded_files' in locals():
-            for filename in downloaded_files:
-                if os.path.exists(filename):
-                    os.remove(filename)
+            if not downloaded_files:
+                raise ValueError("No downloadable video found. The site may require login or block downloads.")
+            bot.edit_message_text("Uploading your video...", chat_id, status_msg.message_id)
+            for filename in dict.fromkeys(downloaded_files):
+                send_file(chat_id, filename, msg.message_id)
+        bot.edit_message_text("Video sent!", chat_id, status_msg.message_id)
+    except Exception as exc:
+        print(f"Video request failed: {exc}")
+        bot.edit_message_text(
+            f"Could not send the video: {str(exc)[:3000]}",
+            chat_id, status_msg.message_id,
+        )
 
 
 if __name__ == '__main__':
     print("Bot is starting...")
-    bot.polling(none_stop=True)
+    bot.infinity_polling()

@@ -1,0 +1,9 @@
+.venv
+.git
+.env
+.env.*
+cookies.txt
+__pycache__
+tests
+*.log
+setup-autostart.ps1
