@@ -69,6 +69,19 @@ class WebhookTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((await self.request(path='/', method='GET'))[0]['status'], 200)
         self.assertEqual((await self.request(path='/missing'))[0]['status'], 404)
 
+    async def test_case_insensitive_secret_header(self):
+        sent = []
+        async def receive():
+            return {'type': 'http.request', 'body': b'{"update_id": 2}'}
+        async def send(event):
+            sent.append(event)
+        scope = {'type': 'http', 'path': '/api/webhook', 'method': 'POST',
+                 'headers': [(b'X-Telegram-Bot-Api-Secret-Token', b'test-secret')]}
+        with patch.object(webhook.bot, 'process_new_updates') as process:
+            await webhook.app(scope, receive, send)
+        self.assertEqual(sent[0]['status'], 200)
+        process.assert_called_once()
+
 
 class VideoTests(unittest.TestCase):
     def test_sends_final_video_and_removes_temporary_files(self):
@@ -101,6 +114,50 @@ class VideoTests(unittest.TestCase):
                 with self.assertRaisesRegex(ValueError, 'too large'):
                     video_bot.send_file(10, file.name, 1)
             bot.send_video.assert_not_called()
+
+    def test_extract_url_trims_trailing_punctuation(self):
+        self.assertEqual(
+            video_bot.extract_url('Watch this: https://example.com/watch?v=123).'),
+            'https://example.com/watch?v=123',
+        )
+        self.assertIsNone(video_bot.extract_url('no link here'))
+
+    def test_is_safe_url_blocks_local_and_private_targets(self):
+        self.assertTrue(video_bot.is_safe_url('https://example.com/video.mp4'))
+        for bad in [
+            'http://localhost:8080/video',
+            'http://127.0.0.1/admin',
+            'http://169.254.169.254/latest/meta-data/',
+            'http://10.0.0.1/internal',
+            'http://[::1]/secret',
+            'http://service.internal/api',
+            'ftp://example.com/file',
+        ]:
+            self.assertFalse(video_bot.is_safe_url(bad), bad)
+
+    def test_unknown_command_replies_with_help_hint(self):
+        fake_bot = Mock()
+        msg = SimpleNamespace(text='/settings', chat=SimpleNamespace(id=10), message_id=1, from_user=SimpleNamespace(id=1))
+        with patch.object(video_bot, 'bot', fake_bot):
+            video_bot.download_video(msg)
+        self.assertIn('/help', fake_bot.reply_to.call_args.args[1])
+
+    def test_allowed_users_blocks_unauthorized_user(self):
+        fake_bot = Mock()
+        msg = SimpleNamespace(text='https://example.com/v', chat=SimpleNamespace(id=10), message_id=1, from_user=SimpleNamespace(id=999))
+        with patch.dict(os.environ, {'ALLOWED_USERS': '111, 222'}), patch.object(video_bot, 'bot', fake_bot):
+            video_bot.download_video(msg)
+        self.assertIn('not authorized', fake_bot.reply_to.call_args.args[1])
+
+    def test_format_error_strips_ansi_and_maps_common_errors(self):
+        err = RuntimeError('\x1b[0;31mERROR:\x1b[0m Unsupported URL: https://example.com')
+        self.assertEqual(video_bot.format_error(err), 'This link is not supported or does not contain a downloadable video.')
+
+    def test_update_status_ignores_telegram_errors(self):
+        fake_bot = Mock()
+        fake_bot.edit_message_text.side_effect = RuntimeError('message not found')
+        with patch.object(video_bot, 'bot', fake_bot):
+            video_bot.update_status(10, 2, 'Video sent!')
 
 
 if __name__ == '__main__':

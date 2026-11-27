@@ -16,6 +16,8 @@ on demand, so your laptop can be off. No polling process or Windows task is need
    - `BOT_TOKEN`: your new BotFather token.
    - `WEBHOOK_SECRET`: a random secret of 1-256 letters, digits, `_` or `-`.
      Generate one locally with `py -c "import secrets; print(secrets.token_urlsafe(32))"`.
+   - `ALLOWED_USERS` (optional): comma-separated Telegram user IDs allowed to use
+     the bot. If omitted, any user who messages the bot can use it.
 5. Deploy. Open the production `.vercel.app` URL and check it returns status `ok`.
    The production webhook must be reachable without Vercel login protection.
 6. Stop any local bot and disable the Windows auto-start task if you installed it.

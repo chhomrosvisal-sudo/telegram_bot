@@ -10,6 +10,8 @@ from telebot.types import Update
 
 from Video_bot import bot
 
+logger = logging.getLogger(__name__)
+
 # Best-effort replay protection within a warm instance; not a durable queue.
 _seen = {}
 
@@ -41,7 +43,7 @@ async def app(scope, receive, send):
     secret = os.environ.get('WEBHOOK_SECRET', '')
     if not secret:
         return await respond(send, 503, {'error': 'Webhook not configured'})
-    headers = dict(scope.get('headers', []))
+    headers = {k.lower(): v for k, v in scope.get('headers', [])}
     supplied = headers.get(b'x-telegram-bot-api-secret-token', b'')
     if not hmac.compare_digest(supplied, secret.encode()):
         return await respond(send, 403, {'error': 'Forbidden'})
@@ -78,4 +80,4 @@ async def app(scope, receive, send):
     try:
         await asyncio.to_thread(bot.process_new_updates, [update])
     except Exception:
-        logging.error('Telegram update %s failed; request was already acknowledged', update_id)
+        logger.exception('Telegram update %s failed; request was already acknowledged', update_id)
